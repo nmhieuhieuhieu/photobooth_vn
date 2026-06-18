@@ -2,57 +2,68 @@
 
 import { Heart, Sparkles } from 'lucide-react';
 import Link from 'next/link';
-import { useLanguage } from '@/hooks/use-language';
+import { usePathname } from 'next/navigation';
 
 export default function Footer() {
-  const { t } = useLanguage();
+  const pathname = usePathname();
+  const isAuthPage = pathname === '/login' || pathname === '/register';
+
+  if (isAuthPage) return null;
 
   return (
-    <footer className='bg-gray-900 text-white mt-auto'>
-      <div className='max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6'>
-        <div className='flex flex-col sm:flex-row items-center justify-between space-y-4 sm:space-y-0'>
-          {/* Left side - Brand */}
-          <div className='flex items-center space-x-2'>
-            <Sparkles className='h-5 w-5 text-pink-400' />
-            <span className='text-sm font-medium'>{t.title}</span>
+    <div className='w-full px-4 sm:px-6 lg:px-8 pb-6 mt-auto flex justify-center'>
+      <footer className='w-full max-w-[1180px] bg-[#fcfaff] rounded-3xl border border-purple-100 shadow-[0_2px_10px_-3px_rgba(168,85,247,0.1)] px-6 py-5 md:px-8 md:py-6'>
+        {/* Top Row */}
+        <div className='flex flex-col md:flex-row items-center justify-between gap-4 md:gap-0'>
+          
+          {/* Left - Logo */}
+          <div className='flex items-center gap-2'>
+            <Sparkles className='h-6 w-6 text-purple-600' />
+            <span className='text-lg font-bold text-slate-900 tracking-tight'>Photobooth</span>
           </div>
 
           {/* Center - Made with love */}
-          <div className='flex items-center space-x-2 text-sm text-gray-300'>
+          <div className='flex items-center gap-1.5 text-sm font-medium text-slate-600'>
             <span>Made with</span>
-            <Heart className='h-4 w-4 text-red-400 fill-current' />
+            <Heart className='h-4 w-4 text-red-500 fill-current' />
             <span>by</span>
-            <Link href='https://tedyfazrin.com' target='_blank' rel='noopener noreferrer'>
-              <span className='text-blue-400'>Tedy Fazrin</span>
+            <Link href='https://github.com/nmhieuhieuhieu' target='_blank' rel='noopener noreferrer' className='text-purple-600 hover:text-purple-700 hover:underline underline-offset-4 transition-colors'>
+              Nguyen Minh Hieu
             </Link>
           </div>
 
-          {/* Right side - Copyright */}
-          <div className='text-sm text-gray-300'>
-            <p>&copy; {new Date().getFullYear()} Photo Booth. All rights reserved.</p>
+          {/* Right - Copyright */}
+          <div className='text-sm text-slate-600 font-medium'>
+            &copy; 2026 Photo Booth. All rights reserved.
           </div>
         </div>
 
-        {/* Bottom section */}
-        <div className='mt-4 pt-4 border-t border-gray-700'>
-          <div className='flex flex-col sm:flex-row items-center justify-between space-y-2 sm:space-y-0'>
-            <p className='text-xs text-gray-400'>Create amazing memories with friends and family</p>
-            <div className='flex space-x-4 text-xs text-gray-400'>
-              <Link href='/privacy' className='hover:text-white transition-colors'>
-                {t.privacyPolicy}
-              </Link>
-              <span>•</span>
-              <Link href='/terms' className='hover:text-white transition-colors'>
-                {t.termsOfService}
-              </Link>
-              <span>•</span>
-              <Link href='/support' className='hover:text-white transition-colors'>
-                {t.supportCenter}
-              </Link>
-            </div>
+        {/* Separator */}
+        <hr className='my-5 border-t border-purple-100/60' />
+
+        {/* Bottom Row */}
+        <div className='flex flex-col md:flex-row items-center justify-between gap-4 md:gap-0'>
+          {/* Left */}
+          <p className='text-sm text-slate-500 font-medium'>
+            Create amazing memories with friends and family
+          </p>
+
+          {/* Right - Links */}
+          <div className='flex items-center gap-3 text-sm font-medium text-slate-500'>
+            <Link href='/privacy' className='hover:text-purple-600 hover:underline underline-offset-4 transition-colors'>
+              Chính sách bảo mật
+            </Link>
+            <span className='text-purple-300'>•</span>
+            <Link href='/terms' className='hover:text-purple-600 hover:underline underline-offset-4 transition-colors'>
+              Điều khoản dịch vụ
+            </Link>
+            <span className='text-purple-300'>•</span>
+            <Link href='/support' className='hover:text-purple-600 hover:underline underline-offset-4 transition-colors'>
+              Trung tâm hỗ trợ
+            </Link>
           </div>
         </div>
-      </div>
-    </footer>
+      </footer>
+    </div>
   );
 }
