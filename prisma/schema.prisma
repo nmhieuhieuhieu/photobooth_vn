@@ -1,0 +1,63 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id            String    @id @default(cuid())
+  name          String
+  email         String    @unique
+  passwordHash  String
+  role          Role      @default(CUSTOMER)
+  status             Status    @default(ACTIVE)
+  phone              String?
+  dateOfBirth        DateTime?
+  gender             Gender?
+  address            String?
+  bio                String?
+  avatarUrl          String?
+  mustChangePassword Boolean   @default(false)
+  passwordChangedAt  DateTime?
+  lastLoginAt        DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  @@index([role])
+  @@index([status])
+  @@index([createdAt])
+}
+
+enum Gender {
+  MALE
+  FEMALE
+  OTHER
+}
+
+enum Role {
+  ADMIN
+  STAFF
+  CUSTOMER
+}
+
+enum Status {
+  ACTIVE
+  DISABLED
+}
+
+model AuditLog {
+  id          String   @id @default(cuid())
+  action      String
+  targetId    String?
+  targetEmail String?
+  actorId     String?
+  actorEmail  String?
+  ipAddress   String?
+  userAgent   String?
+  requestId   String?
+  details     Json?
+  createdAt   DateTime @default(now())
+}
