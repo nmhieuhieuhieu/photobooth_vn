@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Camera, Download, RefreshCw, ImageIcon, Film } from 'lucide-react';
+import { Camera, Download, RefreshCw, ImageIcon, Film, Trash2 } from 'lucide-react';
 import StickerSelector from './sticker-selector';
 import BackgroundFrameSelector from './background-frame-selector';
 import PhotoGallery from './photo-gallery';
@@ -15,44 +15,71 @@ import { stickers } from '@/lib/frames';
 import { backgrounds } from '@/lib/backgrounds';
 import { toast } from '@/hooks/use-toast';
 import { useLanguage } from '@/hooks/use-language';
+import { useTemplates } from '@/features/templates/hooks/use-template-repository';
 import { downloadImage } from '@/lib/composite-image-utils';
 import { createPhotoStrip } from '@/lib/photo-strip-utils';
 
-// Import our custom hooks
 import { useCamera } from '@/hooks/use-camera';
 import { useFabricStickers } from '@/hooks/use-fabric-stickers';
-import { usePhotoGallery } from '@/hooks/use-photo-gallery';
-import { templates } from '@/lib/templates';
+import { useSession } from 'next-auth/react';
+import { DexieGalleryRepository } from '@/features/gallery/infrastructure/repository';
+import { useSequenceSelection } from '@/features/templates/hooks/use-sequence-selection';
+import { useCaptureSequenceStore } from '@/features/templates/hooks/use-capture-sequence-store';
+import { SelectedSequencePanel } from '@/features/templates/components/selected-sequence-panel';
+import { CaptureSequencePreview } from '@/features/templates/components/capture-sequence-preview';
+import { CaptureSequenceContainer } from '@/features/templates/components/sequence-capture/capture-sequence-container';
+
+export type SessionFlowStatus = "selecting" | "sequence-preview" | "capturing" | "reviewing" | "completed" | "sequence-capturing";
 
 export default function PhotoBooth() {
   const { t } = useLanguage();
+  const { templates, isLoading, getTemplateAssets } = useTemplates();
 
-  // UI State
   const [activeTab, setActiveTab] = useState('camera');
   const [isDownloading, setIsDownloading] = useState(false);
-
-  // Photo strip state
   const [stripPhotos, setStripPhotos] = useState<string[]>([]);
-  const [selectedTemplate, setSelectedTemplate] = useState<string>(templates[0].id);
+  const [selectedTemplate, setSelectedTemplate] = useState<string>(''); // Kept for legacy compatibility for now
   const [isTimerActive, setIsTimerActive] = useState(false);
   const [currentPhotoIndex, setCurrentPhotoIndex] = useState(0);
 
-  // Custom hooks
+  const { data: session } = useSession();
+  const [sessionFlow, setSessionFlow] = useState<SessionFlowStatus>('selecting');
+  const sequenceSelection = useSequenceSelection(templates);
+  const initializeSequence = useCaptureSequenceStore((state) => state.initializeSequence);
+
+  useEffect(() => {
+    if (isLoading || templates.length === 0) return;
+
+    const templateFromUrl = new URLSearchParams(window.location.search).get('template');
+    const hasTemplateFromUrl = templateFromUrl && templates.some((template) => template.id === templateFromUrl);
+
+    if (hasTemplateFromUrl && selectedTemplate !== templateFromUrl) {
+      setSelectedTemplate(templateFromUrl);
+      return;
+    }
+
+    if (!selectedTemplate || !templates.some((template) => template.id === selectedTemplate)) {
+      setSelectedTemplate(templates[0].id);
+    }
+  }, [isLoading, selectedTemplate, templates]);
+
   const camera = useCamera();
   const fabricStickers = useFabricStickers();
-  const gallery = usePhotoGallery();
+  const [isSaving, setIsSaving] = useState(false);
 
-  // Refs for strip capture
   const stripCaptureTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const currentTemplate = templates.find((template) => template.id === selectedTemplate) || templates[0];
 
-  // Get current template
-  const currentTemplate = templates.find((t) => t.id === selectedTemplate) || templates[0];
-
-  // Initialize camera on mount
   useEffect(() => {
-    camera.startCamera();
+    if (!isLoading && currentTemplate && activeTab === 'camera' && !camera.isCameraReady) {
+      const timer = setTimeout(() => {
+        camera.startCamera();
+      }, 200);
+      return () => clearTimeout(timer);
+    }
+  }, [isLoading, currentTemplate, activeTab, camera.isCameraReady, camera]);
 
-    // Capture the ref value at effect time
+  useEffect(() => {
     const timeoutRef = stripCaptureTimeoutRef;
 
     return () => {
@@ -63,38 +90,31 @@ export default function PhotoBooth() {
         clearTimeout(timeoutId);
       }
     };
-
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Helper function to reapply background
   const reapplyCurrentBackground = useCallback(() => {
     if (fabricStickers.selectedBackground) {
-      const currentBg = backgrounds.find((bg) => bg.id === fabricStickers.selectedBackground);
-      if (currentBg) {
-        fabricStickers.applyBackground(currentBg);
+      const currentBackground = backgrounds.find((background) => background.id === fabricStickers.selectedBackground);
+      if (currentBackground) {
+        fabricStickers.applyBackground(currentBackground);
       }
     }
   }, [fabricStickers]);
 
-  // Initialize Fabric canvas when preview tab is active
   useEffect(() => {
     if (activeTab === 'preview' && camera.capturedImage) {
-      // Small delay to ensure DOM is ready
       const timer = setTimeout(() => {
         if (!fabricStickers.isFabricReady) {
           fabricStickers.initializeFabricCanvas(activeTab);
         }
 
-        // Set background image if canvas is ready
         if (
           fabricStickers.isFabricReady &&
           fabricStickers.fabricCanvasElementRef.current &&
           camera.capturedImage
         ) {
           fabricStickers.setBackgroundImage(camera.capturedImage);
-
-          // Re-apply current background to ensure proper layering
           setTimeout(reapplyCurrentBackground, 200);
         }
       }, 100);
@@ -102,13 +122,11 @@ export default function PhotoBooth() {
       return () => clearTimeout(timer);
     }
 
-    // If switching away from preview, reset Fabric canvas
     if (activeTab !== 'preview') {
       fabricStickers.resetFabricCanvas();
     }
   }, [activeTab, camera.capturedImage, fabricStickers, reapplyCurrentBackground]);
 
-  // Photo strip capture functionality
   const startPhotoStripCapture = useCallback(() => {
     setStripPhotos([]);
     setCurrentPhotoIndex(0);
@@ -116,38 +134,43 @@ export default function PhotoBooth() {
 
     toast({
       title: 'Strip capture started!',
-      description: `Taking ${currentTemplate.photoCount} photos, one every 5 seconds.`,
+      description: `Taking ${currentTemplate?.captureSettings?.totalPhotos || 1} photos, one every 5 seconds.`,
     });
-  }, [currentTemplate.photoCount]);
+  }, [currentTemplate?.captureSettings?.totalPhotos]);
 
-  // Create composite strip image for editing using the proper layout
   const createCompositeStripImage = useCallback(
     async (photos: string[]) => {
+      const assetObjectUrls: string[] = [];
+
       try {
         if (photos.length === 0) return null;
 
-        // Use the proper photo strip creation function that handles different layouts
+        const templateAssets = currentTemplate ? await getTemplateAssets(currentTemplate.id) : [];
+        const assetUrls: Record<string, string> = {};
+        for (const asset of templateAssets) {
+          const url = URL.createObjectURL(asset.blob);
+          assetUrls[asset.id] = url;
+          assetObjectUrls.push(url);
+        }
+
         const stripImage = await createPhotoStrip({
-          template: {
-            ...currentTemplate,
-            hasBorders: currentTemplate.hasBorders ?? true, // Ensure hasBorders is boolean
-            flattened: currentTemplate.flattened ?? true, // Ensure flattened is boolean
-          },
+          template: currentTemplate!,
           photos,
+          assetUrls,
         });
 
         return stripImage;
       } catch {
         return null;
+      } finally {
+        assetObjectUrls.forEach((url) => URL.revokeObjectURL(url));
       }
     },
-    [currentTemplate],
+    [currentTemplate, getTemplateAssets],
   );
 
-  // Unified photo capture handler that waits for the actual captured image
   const handleStripTimerComplete = useCallback(async () => {
     try {
-      // Capture photo and wait for the result
       const capturedImageUrl = await camera.capturePhoto();
 
       if (!capturedImageUrl) {
@@ -159,22 +182,19 @@ export default function PhotoBooth() {
         return;
       }
 
-      const template = templates.find((t) => t.id === selectedTemplate);
-      const requiredPhotos = template?.photoCount ?? 1;
+      const template = templates.find((item) => item.id === selectedTemplate);
+      const requiredPhotos = template?.captureSettings?.totalPhotos ?? 1;
       const updatedStripPhotos = [...stripPhotos, capturedImageUrl];
       const photosCount = updatedStripPhotos.length;
 
-      // Update strip photos state
       setStripPhotos(updatedStripPhotos);
 
-      // Check if we've captured all required photos
       if (photosCount >= requiredPhotos) {
-        // All photos captured - stop timer and process
         setIsTimerActive(false);
 
-        // Check if it's a single photo template
-        if (requiredPhotos === 1) {
-          // For single photos, use the captured image directly
+        const usesCustomSlotLayout = !template?.legacyLayout;
+
+        if (requiredPhotos === 1 && !usesCustomSlotLayout) {
           camera.setCapturedImageImmediately(capturedImageUrl);
           setActiveTab('preview');
           camera.stopCamera();
@@ -183,7 +203,6 @@ export default function PhotoBooth() {
             description: t.stripCompleteEdit,
           });
         } else {
-          // For multi-photo strips, create composite from all photos
           try {
             const compositeImage = await createCompositeStripImage(updatedStripPhotos);
             if (compositeImage) {
@@ -195,7 +214,6 @@ export default function PhotoBooth() {
                 description: t.stripCompleteEdit,
               });
             } else {
-              // Fallback to strip view if composite creation returns null
               setActiveTab('strip');
               camera.stopCamera();
               toast({
@@ -204,7 +222,6 @@ export default function PhotoBooth() {
               });
             }
           } catch {
-            // Fallback to strip view if composite creation fails
             setActiveTab('strip');
             camera.stopCamera();
             toast({
@@ -214,12 +231,11 @@ export default function PhotoBooth() {
           }
         }
       } else {
-        // More photos needed - increment counter and continue timer
         setCurrentPhotoIndex(currentPhotoIndex + 1);
 
         toast({
           title: `Photo ${photosCount}/${requiredPhotos} captured!`,
-          description: `Next photo in 5 seconds...`,
+          description: 'Next photo in 5 seconds...',
         });
       }
     } catch {
@@ -232,6 +248,7 @@ export default function PhotoBooth() {
   }, [
     stripPhotos,
     selectedTemplate,
+    templates,
     camera,
     setActiveTab,
     t,
@@ -239,7 +256,6 @@ export default function PhotoBooth() {
     currentPhotoIndex,
   ]);
 
-  // Download functionality
   const downloadPhoto = useCallback(async () => {
     if (!camera.capturedImage || isDownloading) return;
 
@@ -266,23 +282,35 @@ export default function PhotoBooth() {
     }
   }, [camera, fabricStickers, isDownloading]);
 
-  // Save to gallery
   const savePhotoToGallery = useCallback(async () => {
     const finalImage = fabricStickers.exportCanvasAsImage();
-    if (finalImage) {
-      await gallery.saveToGallery(finalImage, {
-        hasStickers: fabricStickers.appliedStickers.length > 0,
-        stickerCount: fabricStickers.appliedStickers.length,
-      });
-
-      toast({
-        title: 'Photo saved!',
-        description: 'Your photo has been saved to the gallery.',
-      });
+    if (finalImage && session?.user?.id) {
+      setIsSaving(true);
+      try {
+        await DexieGalleryRepository.save({
+          source: finalImage,
+          userId: session.user.id,
+          type: 'SINGLE',
+          templateId: selectedTemplate
+        });
+        toast({
+          title: 'Photo saved!',
+          description: 'Your photo has been saved to the gallery.',
+        });
+      } catch (error) {
+        toast({
+          title: 'Save failed',
+          description: 'There was a problem saving your photo.',
+          variant: 'destructive',
+        });
+      } finally {
+        setIsSaving(false);
+      }
+    } else if (!session?.user?.id) {
+       toast({ title: 'Error', description: 'User not authenticated', variant: 'destructive' });
     }
-  }, [fabricStickers, gallery]);
+  }, [fabricStickers, session?.user?.id, selectedTemplate]);
 
-  // Photo strip functionality - remove unused function
   const clearPhotoStrip = useCallback(() => {
     setStripPhotos([]);
     setCurrentPhotoIndex(0);
@@ -296,314 +324,450 @@ export default function PhotoBooth() {
     setActiveTab('camera');
   }, [camera, fabricStickers]);
 
-  // Reset photo session
   const resetPhotoSession = useCallback(() => {
     setStripPhotos([]);
     setCurrentPhotoIndex(0);
     setIsTimerActive(false);
-    camera.retakePhoto(); // Clear captured image
+    camera.retakePhoto();
     if (stripCaptureTimeoutRef.current) {
       clearTimeout(stripCaptureTimeoutRef.current);
     }
   }, [camera]);
 
-  // Enhanced template selector handler
-  const handleTemplateChange = useCallback(
-    (templateId: string) => {
-      // If we're changing template and have a session in progress, reset it
-      if (stripPhotos.length > 0 || isTimerActive) {
-        resetPhotoSession();
-      }
-      setSelectedTemplate(templateId);
-    },
-    [stripPhotos.length, isTimerActive, resetPhotoSession],
-  );
-
-  // Handle tab selection
   const handleSelectTab = useCallback(
     (tab: string) => {
       setActiveTab(tab);
-      // If switching to camera tab, reset photo session
       if (tab === 'camera') {
         resetPhotoSession();
         camera.stopCamera();
 
         setTimeout(() => {
-          camera.startCamera(); // Restart camera after a short delay
+          camera.startCamera();
         }, 100);
       }
     },
     [camera, resetPhotoSession],
   );
 
-  // Reset timer and strip state when template changes
   useEffect(() => {
-    // Only reset if we're not in the middle of a capture session
     if (stripPhotos.length === 0) {
       setIsTimerActive(false);
       setCurrentPhotoIndex(0);
     }
   }, [selectedTemplate, stripPhotos.length]);
 
-  return (
-    <div className='w-full max-w-4xl mx-auto p-4 space-y-4'>
-      <Card className='overflow-hidden shadow-lg'>
-        <CardContent className='p-0'>
-          <Tabs value={activeTab} onValueChange={handleSelectTab} className='w-full'>
-            <TabsList className='grid w-full grid-cols-4 bg-muted/50 h-auto'>
-              <TabsTrigger value='camera' className='flex items-center gap-2 px-2 py-3'>
-                <Camera className='h-4 w-4' />
-                <span className='hidden sm:inline'>{t.camera}</span>
-              </TabsTrigger>
-              <TabsTrigger
-                value='preview'
-                className='flex items-center gap-2 px-2 py-3'
-                disabled={!camera.capturedImage}>
-                <ImageIcon className='h-4 w-4' />
-                <span className='hidden sm:inline'>{t.preview}</span>
-              </TabsTrigger>
-              <TabsTrigger value='strip' className='flex items-center gap-2 px-2 py-3'>
-                <Film className='h-4 w-4' />
-                <span className='hidden sm:inline'>{t.strip}</span>
-              </TabsTrigger>
-              <TabsTrigger value='gallery' className='flex items-center gap-2 px-2 py-3'>
-                <ImageIcon className='h-4 w-4' />
-                <span className='hidden sm:inline'>
-                  {t.gallery} ({gallery.galleryPhotos.length})
-                </span>
-                <span className='sm:hidden'>({gallery.galleryPhotos.length})</span>
-              </TabsTrigger>
-            </TabsList>
+  const openSequencePreview = useCallback(() => {
+    if (sequenceSelection.selectedLayouts.length === 0) {
+      return;
+    }
 
-            {/* Camera Tab */}
-            <TabsContent value='camera' className='p-4 space-y-4'>
-              <div>
-                <h3 className='text-lg font-medium mb-3'>{t.chooseLayout}</h3>
-                <TemplateSelector
-                  templates={templates}
-                  selectedTemplate={selectedTemplate}
-                  onSelectTemplate={handleTemplateChange}
-                />
+    initializeSequence(sequenceSelection.selectedLayouts, templates);
+    setSessionFlow('sequence-preview');
+  }, [initializeSequence, sequenceSelection.selectedLayouts, templates]);
+
+  const startSequenceCapture = useCallback(() => {
+    if (sequenceSelection.selectedLayouts.length === 0) {
+      return;
+    }
+
+    initializeSequence(sequenceSelection.selectedLayouts, templates);
+    setSessionFlow('sequence-capturing');
+  }, [initializeSequence, sequenceSelection.selectedLayouts, templates]);
+
+  return (
+    <div className='w-full'>
+      {sessionFlow === 'selecting' ? (
+        <div className="flex flex-col gap-6">
+          <div className="bg-white rounded-3xl p-6 shadow-sm border border-gray-100 flex flex-col lg:flex-row gap-8 min-h-[600px]">
+            {/* Left Column: Grid */}
+            <div className="flex-1">
+              <div className="mb-6 flex items-start gap-3">
+                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600">
+                  <ImageIcon className="h-6 w-6" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-xl font-bold text-gray-900">Chọn nhiều bố cục để chụp</h3>
+                  <p className="mt-1 text-sm text-gray-500">
+                    Bạn có thể chọn nhiều bố cục, hệ thống sẽ chụp lần lượt theo thứ tự bạn chọn.
+                  </p>
+                </div>
               </div>
 
-              <div className='aspect-video bg-black rounded-lg overflow-hidden relative camera-container'>
-                {camera.error ? (
-                  <div className='absolute inset-0 flex items-center justify-center '>
-                    <div className='text-center p-4'>
-                      <p className='mb-4'>{camera.error}</p>
-                      <Button onClick={camera.startCamera} variant='outline'>
-                        {t.retryCamera}
+              <TemplateSelector
+                templates={templates}
+                selectedLayouts={sequenceSelection.selectedLayouts}
+                onToggleSelection={sequenceSelection.toggleLayout}
+              />
+            </div>
+
+            {/* Right Column: Panel */}
+            <div className="w-full lg:w-[360px] xl:w-[400px] shrink-0">
+              <SelectedSequencePanel
+                templates={templates}
+                selectedLayouts={sequenceSelection.selectedLayouts}
+                onRemove={sequenceSelection.removeLayout}
+                onReorder={sequenceSelection.reorderLayouts}
+              />
+            </div>
+          </div>
+
+          {/* Sticky Bottom Action Bar */}
+          <div className="sticky bottom-4 z-40 bg-white/90 backdrop-blur-md border border-gray-200 shadow-lg rounded-2xl p-4 flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div className="flex items-center gap-4 w-full sm:w-auto justify-between sm:justify-start">
+              <Button
+                variant="ghost"
+                className="text-red-600 hover:text-red-700 hover:bg-red-50 gap-2 font-medium"
+                onClick={sequenceSelection.clearSelection}
+                disabled={sequenceSelection.selectedLayouts.length === 0}
+              >
+                <Trash2 className="w-4 h-4" />
+                Bỏ chọn tất cả
+              </Button>
+              <span className="text-sm font-medium text-gray-600 bg-gray-100 px-3 py-1.5 rounded-full">
+                Đã chọn <strong className="text-indigo-600">{sequenceSelection.selectedLayouts.length}</strong> bố cục
+              </span>
+            </div>
+
+            <div className="flex items-center gap-3 w-full sm:w-auto">
+              <Button
+                variant="outline"
+                className="flex-1 sm:flex-none border-gray-200 text-gray-700 font-medium"
+                disabled={sequenceSelection.selectedLayouts.length === 0}
+                onClick={openSequencePreview}
+              >
+                Xem trước chuỗi chụp
+              </Button>
+              <Button
+                className="flex-1 sm:flex-none bg-indigo-600 hover:bg-indigo-700 text-white font-medium"
+                disabled={sequenceSelection.selectedLayouts.length === 0}
+                onClick={openSequencePreview}
+              >
+                Tiếp tục thiết lập chuỗi
+              </Button>
+            </div>
+          </div>
+        </div>
+      ) : sessionFlow === 'sequence-preview' ? (
+        <CaptureSequencePreview
+          selectedLayouts={sequenceSelection.selectedLayouts}
+          templates={templates}
+          onBack={() => setSessionFlow('selecting')}
+          onStartCapture={startSequenceCapture}
+        />
+      ) : sessionFlow === 'sequence-capturing' ? (
+        <CaptureSequenceContainer 
+          templates={templates}
+          camera={camera}
+          getTemplateAssets={getTemplateAssets}
+          onComplete={() => {
+             setSessionFlow('completed');
+             setActiveTab('gallery');
+             toast({
+               title: 'Chụp chuỗi hoàn tất',
+               description: 'Tất cả các ảnh ghép đã được lưu vào thư viện.',
+             });
+          }}
+          onCancel={() => setSessionFlow('selecting')}
+        />
+      ) : (
+      <Card className='overflow-hidden rounded-[20px] border border-fuchsia-100/80 bg-white/92 shadow-[0_18px_55px_rgba(15,23,42,0.08)] backdrop-blur-xl'>
+        <CardContent className='flex min-h-[560px] flex-col p-4 sm:p-6 lg:p-7'>
+          {isLoading || !currentTemplate ? (
+            <div className='flex h-full w-full flex-col items-center justify-center py-24'>
+              <div className='mb-4 h-10 w-10 animate-spin rounded-full border-4 border-fuchsia-200 border-t-fuchsia-600' />
+              <span className='font-medium text-slate-500'>Đang tải bố cục...</span>
+            </div>
+          ) : (
+            <>
+              <Tabs value={activeTab} onValueChange={handleSelectTab} className='flex w-full flex-grow flex-col gap-5'>
+                <TabsList className='grid h-auto w-full grid-cols-4 gap-2 rounded-[18px] border border-fuchsia-100 bg-fuchsia-50/80 p-1.5'>
+                  <TabsTrigger
+                    value='camera'
+                    className='flex min-h-11 items-center justify-center gap-2 rounded-[14px] px-3 py-3 text-sm font-medium text-slate-500 transition data-[state=active]:bg-white data-[state=active]:text-fuchsia-700 data-[state=active]:shadow-[0_10px_24px_rgba(192,38,211,0.14)]'>
+                    <Camera className='h-4 w-4' />
+                    <span className='hidden sm:inline'>{t.camera}</span>
+                  </TabsTrigger>
+                  <TabsTrigger
+                    value='preview'
+                    className='flex min-h-11 items-center justify-center gap-2 rounded-[14px] px-3 py-3 text-sm font-medium text-slate-500 transition data-[state=active]:bg-white data-[state=active]:text-fuchsia-700 data-[state=active]:shadow-[0_10px_24px_rgba(192,38,211,0.14)]'
+                    disabled={!camera.capturedImage}>
+                    <ImageIcon className='h-4 w-4' />
+                    <span className='hidden sm:inline'>{t.preview}</span>
+                  </TabsTrigger>
+                  <TabsTrigger
+                    value='strip'
+                    className='flex min-h-11 items-center justify-center gap-2 rounded-[14px] px-3 py-3 text-sm font-medium text-slate-500 transition data-[state=active]:bg-white data-[state=active]:text-fuchsia-700 data-[state=active]:shadow-[0_10px_24px_rgba(192,38,211,0.14)]'>
+                    <Film className='h-4 w-4' />
+                    <span className='hidden sm:inline'>{t.strip}</span>
+                  </TabsTrigger>
+                  <TabsTrigger
+                    value='gallery'
+                    className='flex min-h-11 items-center justify-center gap-2 rounded-[14px] px-3 py-3 text-sm font-medium text-slate-500 transition data-[state=active]:bg-white data-[state=active]:text-fuchsia-700 data-[state=active]:shadow-[0_10px_24px_rgba(192,38,211,0.14)]'>
+                    <ImageIcon className='h-4 w-4' />
+                    <span className='hidden sm:inline'>{t.gallery}</span>
+                  </TabsTrigger>
+                </TabsList>
+
+                <TabsContent value='camera' className='m-0 space-y-5'>
+                  <div className='flex items-center justify-between mb-4'>
+                     <Button variant="ghost" onClick={() => setSessionFlow('selecting')}>
+                       ← Quay lại chọn bố cục
+                     </Button>
+                  </div>
+                  
+                  <div className='overflow-hidden rounded-[18px] border border-fuchsia-100 bg-slate-950 shadow-[0_20px_40px_rgba(15,23,42,0.18)]'>
+                    <div className='relative aspect-video camera-container'>
+                      {camera.error ? (
+                        <div className='absolute inset-0 flex items-center justify-center'>
+                          <div className='max-w-md text-center text-white/90'>
+                            <p className='mb-4 text-sm sm:text-base'>{camera.error}</p>
+                            <Button
+                              onClick={camera.startCamera}
+                              variant='outline'
+                              className='border-white/30 bg-white/10 text-white hover:bg-white/20'>
+                              {t.retryCamera}
+                            </Button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <video
+                            ref={camera.videoRef}
+                            autoPlay
+                            muted
+                            playsInline
+                            className='h-full w-full object-cover scale-x-[-1]'
+                          />
+                          <canvas ref={camera.canvasRef} className='hidden' />
+                          {isTimerActive && (
+                            <TimerIndicator
+                              interval={5000}
+                              isActive={isTimerActive}
+                              onIntervalComplete={handleStripTimerComplete}
+                              currentPhotoIndex={currentPhotoIndex}
+                              totalPhotos={currentTemplate?.captureSettings?.totalPhotos || 1}
+                            />
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className='flex flex-wrap items-center justify-center gap-3'>
+                    <Button
+                      onClick={startPhotoStripCapture}
+                      disabled={!camera.isCameraReady || camera.isCapturing || isTimerActive}
+                      size='lg'
+                      className='rounded-full bg-gradient-to-r from-fuchsia-600 via-purple-600 to-pink-600 px-6 text-white shadow-[0_14px_30px_rgba(192,38,211,0.26)] hover:from-fuchsia-700 hover:via-purple-700 hover:to-pink-700'>
+                      <Camera className='mr-2 h-5 w-5' />
+                      {camera.isCapturing ? t.capturing : t.takePhoto}
+                    </Button>
+
+                    {(stripPhotos.length > 0 || isTimerActive || camera.capturedImage) && (
+                      <Button
+                        onClick={resetPhotoSession}
+                        variant='outline'
+                        size='lg'
+                        className='rounded-full border-fuchsia-200 bg-white px-6 text-slate-700 hover:bg-fuchsia-50 hover:text-fuchsia-700'>
+                        <RefreshCw className='mr-2 h-5 w-5' />
+                        New Session
+                      </Button>
+                    )}
+                  </div>
+                </TabsContent>
+
+                <TabsContent value='preview' className='m-0 space-y-4'>
+                  {camera.capturedImage ? (
+                    <div className='space-y-4'>
+                      <div className='flex justify-center'>
+                        <div className='relative'>
+                          <div className='absolute -inset-5 rounded-[22px] bg-gradient-to-r from-fuchsia-200/60 via-purple-200/55 to-pink-200/55 blur-2xl opacity-80' />
+                          <div className='relative rounded-[20px] border border-fuchsia-100 bg-white p-3 shadow-[0_18px_42px_rgba(15,23,42,0.12)]'>
+                            <canvas
+                              ref={fabricStickers.fabricCanvasElementRef}
+                              className='max-w-full rounded-[16px] border border-fuchsia-100 shadow-sm'
+                            />
+                            <div className='absolute right-3 top-3 h-3 w-3 animate-pulse rounded-full bg-emerald-500' />
+                            <div className='absolute bottom-3 left-3 rounded-full bg-slate-950/80 px-3 py-1 text-[11px] font-semibold uppercase tracking-[0.18em] text-white'>
+                              Live Edit
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className='space-y-4'>
+                        <div className='rounded-[18px] border border-fuchsia-100 bg-gradient-to-br from-white via-fuchsia-50/50 to-pink-50/70 p-4'>
+                          <div className='mb-3 flex items-center gap-2'>
+                            <div className='h-2.5 w-2.5 rounded-full bg-fuchsia-500' />
+                            <h3 className='text-base font-semibold text-slate-900'>{t.stickers}</h3>
+                          </div>
+                          <StickerSelector stickers={stickers} onSelectSticker={fabricStickers.addSticker} />
+                        </div>
+
+                        <div className='rounded-[18px] border border-fuchsia-100 bg-gradient-to-br from-white via-purple-50/55 to-fuchsia-50/70 p-4'>
+                          <div className='mb-3 flex items-center gap-2'>
+                            <div className='h-2.5 w-2.5 rounded-full bg-purple-500' />
+                            <h3 className='text-base font-semibold text-slate-900'>{t.backgroundsFrames}</h3>
+                          </div>
+                          <BackgroundFrameSelector
+                            selectedBackground={fabricStickers.selectedBackground}
+                            selectedFrame={fabricStickers.selectedFrame}
+                            onSelectBackground={fabricStickers.applyBackground}
+                            onSelectFrame={fabricStickers.applyFrame}
+                          />
+                        </div>
+
+                        <div className='rounded-[18px] border border-fuchsia-100 bg-white p-4 shadow-sm'>
+                          <div className='mb-4 flex items-center gap-2'>
+                            <div className='h-2.5 w-2.5 rounded-full bg-pink-500' />
+                            <h3 className='text-base font-semibold text-slate-900'>Hành động</h3>
+                          </div>
+                          <div className='flex flex-wrap gap-3'>
+                            <Button
+                              onClick={resetPhoto}
+                              variant='outline'
+                              size='lg'
+                              className='rounded-full border-fuchsia-200 text-slate-700 hover:bg-fuchsia-50 hover:text-fuchsia-700'>
+                              <RefreshCw className='mr-2 h-4 w-4' />
+                              {t.retake}
+                            </Button>
+
+                            <Button
+                              onClick={downloadPhoto}
+                              disabled={isDownloading}
+                              size='lg'
+                              className='rounded-full bg-gradient-to-r from-fuchsia-600 via-purple-600 to-pink-600 text-white shadow-[0_14px_30px_rgba(192,38,211,0.22)] hover:from-fuchsia-700 hover:via-purple-700 hover:to-pink-700'>
+                              <Download className='mr-2 h-4 w-4' />
+                              {isDownloading ? t.downloading : t.download}
+                            </Button>
+
+                            <Button
+                              onClick={savePhotoToGallery}
+                              disabled={isSaving}
+                              size='lg'
+                              className='rounded-full bg-fuchsia-50 text-fuchsia-700 hover:bg-fuchsia-100'>
+                              <ImageIcon className='mr-2 h-4 w-4' />
+                              {isSaving ? t.saving : t.saveToGallery}
+                            </Button>
+
+                            {fabricStickers.appliedStickers.length > 0 && (
+                              <Button
+                                onClick={fabricStickers.clearAllStickers}
+                                variant='outline'
+                                className='rounded-full border-fuchsia-200 text-slate-700 hover:bg-fuchsia-50 hover:text-fuchsia-700'>
+                                {t.clearStickers}
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className='rounded-[18px] border border-dashed border-fuchsia-200 bg-fuchsia-50/60 py-14 text-center'>
+                      <p className='mb-4 text-slate-500'>{t.noPhotoTaken}</p>
+                      <Button
+                        onClick={() => setActiveTab('camera')}
+                        className='rounded-full bg-gradient-to-r from-fuchsia-600 via-purple-600 to-pink-600 text-white hover:from-fuchsia-700 hover:via-purple-700 hover:to-pink-700'>
+                        {t.takePhotoFirst}
                       </Button>
                     </div>
-                  </div>
-                ) : (
-                  <>
-                    <video
-                      ref={camera.videoRef}
-                      autoPlay
-                      muted
-                      playsInline
-                      className='w-full h-full object-cover scale-x-[-1]'
-                    />
-                    <canvas ref={camera.canvasRef} className='hidden' />
+                  )}
+                </TabsContent>
 
-                    {/* Timer Indicator for Strip Mode */}
-                    {isTimerActive && (
-                      <TimerIndicator
-                        interval={5000}
-                        isActive={isTimerActive}
-                        onIntervalComplete={handleStripTimerComplete}
-                        currentPhotoIndex={currentPhotoIndex}
-                        totalPhotos={currentTemplate.photoCount}
-                      />
+                <TabsContent value='strip' className='m-0 space-y-4'>
+                  <div className='mx-auto w-full max-w-sm rounded-[18px] border border-fuchsia-100 bg-gradient-to-b from-white to-fuchsia-50/50 p-4'>
+                    <PhotoStrip photos={stripPhotos} selectedTemplate={selectedTemplate} />
+                  </div>
+
+                  <div className='flex flex-wrap justify-center gap-3'>
+                    <Button
+                      onClick={clearPhotoStrip}
+                      variant='outline'
+                      size='lg'
+                      className='rounded-full border-fuchsia-200 text-slate-700 hover:bg-fuchsia-50 hover:text-fuchsia-700'>
+                      <RefreshCw className='mr-2 h-4 w-4' />
+                      {t.clearStrip}
+                    </Button>
+
+                    {stripPhotos.length > 0 && (
+                      <Button
+                        onClick={downloadPhoto}
+                        disabled={isDownloading}
+                        size='lg'
+                        className='rounded-full bg-gradient-to-r from-fuchsia-600 via-purple-600 to-pink-600 text-white hover:from-fuchsia-700 hover:via-purple-700 hover:to-pink-700'>
+                        <Download className='mr-2 h-4 w-4' />
+                        {isDownloading ? t.downloading : t.download}
+                      </Button>
                     )}
-                  </>
-                )}
-              </div>
-
-              <div className='flex flex-wrap gap-3 justify-center'>
-                <Button
-                  onClick={startPhotoStripCapture}
-                  disabled={!camera.isCameraReady || camera.isCapturing || isTimerActive}
-                  size='lg'
-                  className='bg-pink-500 hover:bg-pink-600'>
-                  <Camera className='mr-2 h-5 w-5' />
-                  {camera.isCapturing ? t.capturing : t.takePhoto}
-                </Button>
-
-                {/* Show reset button if there's an active session */}
-                {(stripPhotos.length > 0 || isTimerActive || camera.capturedImage) && (
-                  <Button onClick={resetPhotoSession} variant='outline' size='lg'>
-                    <RefreshCw className='mr-2 h-5 w-5' />
-                    New Session
-                  </Button>
-                )}
-              </div>
-            </TabsContent>
-
-            {/* Preview Tab */}
-            <TabsContent value='preview' className='p-4 space-y-4'>
-              {camera.capturedImage ? (
-                <div className='space-y-4'>
-                  <div className='flex justify-center'>
-                    <div className='relative'>
-                      <div className='absolute -inset-4 bg-gradient-to-r from-pink-200 via-purple-200 to-blue-200 rounded-xl blur-lg opacity-30'></div>
-                      <div className='relative bg-white p-2 rounded-xl shadow-xl border border-gray-100'>
-                        <canvas
-                          ref={fabricStickers.fabricCanvasElementRef}
-                          className='border border-gray-200 rounded-lg shadow-sm max-w-full'
-                        />
-                        <div className='absolute top-1 right-1 bg-green-500 w-3 h-3 rounded-full animate-pulse'></div>
-                        <div className='absolute bottom-1 left-1 px-2 py-1 bg-black/70 text-white text-xs rounded-md font-medium'>
-                          LIVE EDIT
-                        </div>
-                      </div>
-                    </div>
                   </div>
+                </TabsContent>
 
-                  {/* Sticker Selector */}
-                  <div className='relative'>
-                    <div className='absolute inset-0 bg-gradient-to-r from-pink-50 to-purple-50 rounded-lg -z-10'></div>
-                    <div className='border border-pink-200 rounded-lg p-4 bg-white/80 backdrop-blur-sm'>
-                      <div className='flex items-center gap-2 mb-3'>
-                        <div className='w-2 h-2 bg-pink-500 rounded-full animate-pulse'></div>
-                        <h3 className='text-lg font-medium text-gray-800'>
-                          ✨ {t.stickers}
-                        </h3>
-                        <div className='px-2 py-1 bg-pink-100 text-pink-700 text-xs rounded-full font-medium'>
-                          NEW
-                        </div>
-                      </div>
-                      <StickerSelector
-                        stickers={stickers}
-                        onSelectSticker={fabricStickers.addSticker}
-                      />
-                    </div>
+                <TabsContent value='gallery' className='m-0 rounded-[18px] border border-fuchsia-100 bg-white p-4'>
+                  <PhotoGallery />
+                </TabsContent>
+              </Tabs>
+
+              <div className='mt-5 flex flex-col gap-3 border-t border-fuchsia-100 pt-4 text-sm lg:flex-row lg:items-center lg:justify-between'>
+                <p className='text-slate-500'>
+                  <span className='font-semibold text-fuchsia-700'>Mẹo nhỏ:</span> Chọn bố cục trước để camera và dải ảnh hiển thị đúng ngay từ đầu.
+                </p>
+
+                <div className='flex flex-wrap items-center gap-2 text-xs font-medium sm:text-sm'>
+                  <div
+                    className={`inline-flex items-center gap-2 rounded-full px-3 py-1.5 ${
+                      activeTab === 'camera' ? 'bg-fuchsia-50 text-fuchsia-700' : 'bg-slate-50 text-slate-400'
+                    }`}>
+                    <span
+                      className={`flex h-6 w-6 items-center justify-center rounded-full ${
+                        activeTab === 'camera' ? 'bg-fuchsia-600 text-white' : 'bg-slate-200 text-slate-500'
+                      }`}>
+                      1
+                    </span>
+                    Chọn bố cục
                   </div>
-
-                  {/* Background & Frame Selector */}
-                  <div className='relative'>
-                    <div className='absolute inset-0 bg-gradient-to-r from-blue-50 to-indigo-50 rounded-lg -z-10'></div>
-                    <div className='border border-blue-200 rounded-lg p-4 bg-white/80 backdrop-blur-sm'>
-                      <div className='flex items-center gap-2 mb-3'>
-                        <div className='w-2 h-2 bg-blue-500 rounded-full animate-pulse'></div>
-                        <h3 className='text-lg font-medium text-gray-800'>
-                          🎨 {t.backgroundsFrames}
-                        </h3>
-                        <div className='px-2 py-1 bg-blue-100 text-blue-700 text-xs rounded-full font-medium'>
-                          PRO
-                        </div>
-                      </div>
-                      <BackgroundFrameSelector
-                        selectedBackground={fabricStickers.selectedBackground}
-                        selectedFrame={fabricStickers.selectedFrame}
-                        onSelectBackground={fabricStickers.applyBackground}
-                        onSelectFrame={fabricStickers.applyFrame}
-                      />
-                    </div>
+                  <div
+                    className={`inline-flex items-center gap-2 rounded-full px-3 py-1.5 ${
+                      camera.isCapturing ? 'bg-fuchsia-50 text-fuchsia-700' : 'bg-slate-50 text-slate-400'
+                    }`}>
+                    <span
+                      className={`flex h-6 w-6 items-center justify-center rounded-full ${
+                        camera.isCapturing ? 'bg-fuchsia-600 text-white' : 'bg-slate-200 text-slate-500'
+                      }`}>
+                      2
+                    </span>
+                    Chuẩn bị
                   </div>
-
-                  {/* Action Buttons */}
-                  <div className='relative'>
-                    <div className='absolute inset-0 bg-gradient-to-r from-green-50 to-emerald-50 rounded-lg -z-10'></div>
-                    <div className='border border-green-200 rounded-lg p-4 bg-white/80 backdrop-blur-sm'>
-                      <div className='flex items-center gap-2 mb-4'>
-                        <div className='w-2 h-2 bg-green-500 rounded-full animate-pulse'></div>
-                        <h3 className='text-lg font-medium text-gray-800'>
-                          🚀 Actions
-                        </h3>
-                      </div>
-                      <div className='flex flex-wrap gap-3 justify-center'>
-                        <Button 
-                          onClick={resetPhoto} 
-                          variant='outline' 
-                          size='lg'
-                          className='border-orange-200 hover:bg-orange-50 hover:border-orange-300 transition-all duration-200'>
-                          <RefreshCw className='mr-2 h-4 w-4' />
-                          {t.retake}
-                        </Button>
-
-                        <Button
-                          onClick={downloadPhoto}
-                          disabled={isDownloading}
-                          size='lg'
-                          className='bg-gradient-to-r from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 text-white shadow-lg hover:shadow-xl transition-all duration-200'>
-                          <Download className='mr-2 h-4 w-4' />
-                          {isDownloading ? t.downloading : t.download}
-                        </Button>
-
-                        <Button
-                          onClick={savePhotoToGallery}
-                          disabled={gallery.isSaving}
-                          size='lg'
-                          className='bg-gradient-to-r from-pink-500 to-pink-600 hover:from-pink-600 hover:to-pink-700 text-white shadow-lg hover:shadow-xl transition-all duration-200'>
-                          <ImageIcon className='mr-2 h-4 w-4' />
-                          {gallery.isSaving ? t.saving : t.saveToGallery}
-                        </Button>
-
-                        {fabricStickers.appliedStickers.length > 0 && (
-                          <Button 
-                            onClick={fabricStickers.clearAllStickers} 
-                            variant='outline'
-                            className='border-red-200 hover:bg-red-50 hover:border-red-300 transition-all duration-200'>
-                            {t.clearStickers}
-                          </Button>
-                        )}
-                      </div>
-                    </div>
+                  <div
+                    className={`inline-flex items-center gap-2 rounded-full px-3 py-1.5 ${
+                      activeTab === 'preview' ? 'bg-fuchsia-50 text-fuchsia-700' : 'bg-slate-50 text-slate-400'
+                    }`}>
+                    <span
+                      className={`flex h-6 w-6 items-center justify-center rounded-full ${
+                        activeTab === 'preview' ? 'bg-fuchsia-600 text-white' : 'bg-slate-200 text-slate-500'
+                      }`}>
+                      3
+                    </span>
+                    Chỉnh sửa
+                  </div>
+                  <div
+                    className={`inline-flex items-center gap-2 rounded-full px-3 py-1.5 ${
+                      activeTab === 'gallery' ? 'bg-fuchsia-50 text-fuchsia-700' : 'bg-slate-50 text-slate-400'
+                    }`}>
+                    <span
+                      className={`flex h-6 w-6 items-center justify-center rounded-full ${
+                        activeTab === 'gallery' ? 'bg-fuchsia-600 text-white' : 'bg-slate-200 text-slate-500'
+                      }`}>
+                      4
+                    </span>
+                    Lưu & chia sẻ
                   </div>
                 </div>
-              ) : (
-                <div className='text-center py-12'>
-                  <p className='text-muted-foreground mb-4'>{t.noPhotoTaken}</p>
-                  <Button
-                    onClick={() => setActiveTab('camera')}
-                    className='bg-pink-500 hover:bg-pink-600'>
-                    {t.takePhotoFirst}
-                  </Button>
-                </div>
-              )}
-            </TabsContent>
-
-            {/* Photo Strip Tab */}
-            <TabsContent value='strip' className='p-4 space-y-4'>
-              <div className='w-full max-w-sm mx-auto'>
-                <PhotoStrip photos={stripPhotos} selectedTemplate={selectedTemplate} />
               </div>
-
-              <div className='flex flex-wrap gap-3 justify-center'>
-                <Button onClick={clearPhotoStrip} variant='outline' size='lg'>
-                  <RefreshCw className='mr-2 h-4 w-4' />
-                  {t.clearStrip}
-                </Button>
-
-                {stripPhotos.length > 0 && (
-                  <Button
-                    onClick={downloadPhoto}
-                    disabled={isDownloading}
-                    size='lg'
-                    className='bg-pink-500 hover:bg-pink-600'>
-                    <Download className='mr-2 h-4 w-4' />
-                    {isDownloading ? t.downloading : t.download}
-                  </Button>
-                )}
-              </div>
-            </TabsContent>
-
-            {/* Gallery Tab */}
-            <TabsContent value='gallery' className='p-4'>
-              <PhotoGallery
-                photos={gallery.galleryPhotos.map((photo) => ({
-                  id: photo.id,
-                  imageData: photo.src,
-                  timestamp: photo.timestamp,
-                }))}
-                onDeletePhoto={gallery.deleteFromGallery}
-              />
-            </TabsContent>
-          </Tabs>
+            </>
+          )}
         </CardContent>
       </Card>
+      )}
     </div>
   );
 }

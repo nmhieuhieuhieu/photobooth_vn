@@ -360,6 +360,49 @@ export function useFabricStickers() {
     }
   }, []);
 
+  const exportCanvasAsBlob = useCallback(async (): Promise<Blob | null> => {
+    if (!fabricCanvasRef.current) return null;
+    try {
+      const canvas = fabricCanvasRef.current;
+      const dataUrl = canvas.toDataURL({
+        format: 'png',
+        quality: 1.0,
+        multiplier: 2,
+      });
+      const response = await fetch(dataUrl);
+      return await response.blob();
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const exportState = useCallback(() => {
+    if (!fabricCanvasRef.current) return null;
+    return {
+      fabricJson: fabricCanvasRef.current.toJSON(['name', 'stickerId']),
+      appliedStickers,
+      selectedBackground,
+      selectedFrame
+    };
+  }, [appliedStickers, selectedBackground, selectedFrame]);
+
+  const loadState = useCallback(async (state: any) => {
+    if (!fabricCanvasRef.current || !state) return;
+    
+    setAppliedStickers(state.appliedStickers || []);
+    setSelectedBackground(state.selectedBackground || 'white');
+    setSelectedFrame(state.selectedFrame || 'none');
+    
+    if (state.fabricJson) {
+      return new Promise<void>((resolve) => {
+        fabricCanvasRef.current!.loadFromJSON(state.fabricJson).then(() => {
+          fabricCanvasRef.current!.renderAll();
+          resolve();
+        });
+      });
+    }
+  }, []);
+
   // Cleanup
   const cleanup = useCallback(() => {
     if (fabricCanvasRef.current) {
@@ -698,5 +741,8 @@ export function useFabricStickers() {
     applyBackground,
     applyFrame,
     refreshPhotoSizing,
+    exportState,
+    loadState,
+    exportCanvasAsBlob,
   };
 }

@@ -1,21 +1,12 @@
 import { Canvas, FabricText } from 'fabric';
 import { createFabricCanvas, createFabricImage, createFabricRect, loadImage } from './fabric-utils';
 
-export interface Template {
-  id: string;
-  name: string;
-  size: string;
-  aspectRatio: number;
-  orientation: 'portrait' | 'landscape';
-  photoCount: number;
-  layout: 'vertical' | 'grid' | 'single';
-  hasBorders: boolean;
-  flattened: boolean;
-}
+import { Template } from '@/features/templates/domain/template.types';
 
 export interface PhotoStripOptions {
   template: Template;
   photos: string[];
+  assetUrls?: Record<string, string>; // Maps asset.id to blob url
   stickers?: Array<{
     id: string;
     src: string;
@@ -74,11 +65,12 @@ export function calculateCanvasDimensions(
         height: singleHeight + borderWidth * 2,
       };
     default:
+      const totalPhotos = template.captureSettings?.totalPhotos || template.slots.length;
       return {
         width: singleWidth + borderWidth * 2,
         height:
-          singleHeight * template.photoCount +
-          spacing * (template.photoCount - 1) +
+          singleHeight * totalPhotos +
+          spacing * (totalPhotos - 1) +
           borderWidth * 2,
       };
   }
@@ -147,7 +139,8 @@ export function calculateImagePositions(
       positions.push({ left: borderWidth, top: borderWidth });
       break;
     default:
-      for (let i = 0; i < template.photoCount; i++) {
+      const totalPhotos = template.captureSettings?.totalPhotos || template.slots.length;
+      for (let i = 0; i < totalPhotos; i++) {
         positions.push({
           left: borderWidth,
           top: borderWidth + i * (singleHeight + spacing),
@@ -183,9 +176,10 @@ export async function loadImages(imageSources: string[]): Promise<HTMLImageEleme
  * Creates a photo strip using Fabric.js
  */
 export async function createPhotoStrip(options: PhotoStripOptions): Promise<string | null> {
-  const { template, photos, stickers = [], borderWidth = 4, spacing = 10 } = options;
+  const { template, photos, assetUrls = {}, stickers = [], borderWidth = 4, spacing = 10 } = options;
 
-  if (photos.length !== template.photoCount) {
+  const totalPhotos = template.captureSettings?.totalPhotos || template.slots.length;
+  if (photos.length !== totalPhotos) {
     return null;
   }
 
@@ -193,8 +187,12 @@ export async function createPhotoStrip(options: PhotoStripOptions): Promise<stri
     // Load all images
     const images = await loadImages(photos);
 
-    if (images.length < Math.ceil(template.photoCount * 0.75)) {
+    if (images.length < Math.ceil(totalPhotos * 0.75)) {
       throw new Error('Too few images loaded successfully');
+    }
+
+    if (!template.legacyLayout) {
+      return createCustomTemplateStrip(template, images, stickers, assetUrls);
     }
 
     // Get dimensions from first image
@@ -279,6 +277,104 @@ export async function createPhotoStrip(options: PhotoStripOptions): Promise<stri
   } catch {
     return null;
   }
+}
+
+async function createCustomTemplateStrip(
+  template: Template,
+  images: HTMLImageElement[],
+  stickers: PhotoStripOptions['stickers'] = [],
+  assetUrls: Record<string, string> = {},
+): Promise<string | null> {
+  const canvasElement = document.createElement('canvas');
+  const stripCanvas = createFabricCanvas(canvasElement, {
+    width: template.canvas.width,
+    height: template.canvas.height,
+    backgroundColor: template.canvas.backgroundColor || 'white',
+    selection: false,
+    interactive: false,
+  });
+
+  // Combine slots and assets into a single render queue sorted by zIndex
+  type RenderItem = { type: 'slot'; slot: any } | { type: 'asset'; asset: any };
+  const renderQueue: RenderItem[] = [
+    ...(template.slots || []).map(slot => ({ type: 'slot' as const, slot })),
+    ...(template.assets || []).map(asset => ({ type: 'asset' as const, asset }))
+  ].sort((a, b) => {
+    const aZ = a.type === 'slot' ? (a.slot.zIndex ?? 10) : (a.asset.zIndex ?? 0);
+    const bZ = b.type === 'slot' ? (b.slot.zIndex ?? 10) : (b.asset.zIndex ?? 0);
+    return aZ - bZ;
+  });
+
+  for (const item of renderQueue) {
+    if (item.type === 'asset') {
+      const asset = item.asset;
+      if (!asset.isVisible || asset.type === 'thumbnail') continue;
+      
+      // Load asset image
+      let url = assetUrls[asset.id];
+      // Fallback to legacy structure if assetUrls is empty but we have background/foreground
+      if (!url && asset.url) url = asset.url; // Use original if it's a real url
+      if (!url) continue;
+
+      try {
+        const img = await loadImage(url);
+        stripCanvas.add(
+          createFabricImage(img, {
+            left: asset.x,
+            top: asset.y,
+            scaleX: asset.scaleX,
+            scaleY: asset.scaleY,
+            angle: asset.rotation,
+          }),
+        );
+      } catch (err) {
+        console.error('Failed to load asset', asset.id);
+      }
+    } else {
+      const slot = item.slot;
+      if (!slot.isVisible) continue;
+
+      const image = images[slot.captureIndex ?? 0] || images[0];
+      if (!image) continue;
+
+      const coverScale = Math.max(slot.width / image.width, slot.height / image.height);
+      const imageScale = coverScale * Math.max(1, slot.cropScale ?? 1);
+      const displayWidth = image.width * imageScale;
+      const displayHeight = image.height * imageScale;
+      const minOffsetX = slot.width - displayWidth;
+      const minOffsetY = slot.height - displayHeight;
+      const offsetX = Math.min(0, Math.max(slot.cropOffsetX ?? 0, minOffsetX));
+      const offsetY = Math.min(0, Math.max(slot.cropOffsetY ?? 0, minOffsetY));
+
+      const fabricImg = createFabricImage(image, {
+        left: slot.x + offsetX,
+        top: slot.y + offsetY,
+        scaleX: imageScale,
+        scaleY: imageScale,
+        clipPath: createFabricRect({
+          left: slot.x,
+          top: slot.y,
+          width: slot.width,
+          height: slot.height,
+          rx: slot.borderRadius ?? 0,
+          ry: slot.borderRadius ?? 0,
+          absolutePositioned: true,
+        }),
+      });
+      stripCanvas.add(fabricImg);
+    }
+  }
+
+  await addStickersToStrip(stripCanvas, stickers, template.canvas.width, template.canvas.height);
+
+  const dataURL = stripCanvas.toDataURL({
+    format: 'jpeg',
+    quality: 0.9,
+    multiplier: 1,
+  });
+
+  stripCanvas.dispose();
+  return dataURL;
 }
 
 /**

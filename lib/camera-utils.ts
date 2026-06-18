@@ -81,6 +81,50 @@ export function capturePhotoFromVideo(
 }
 
 /**
+ * Captures a photo from video element and returns a Promise resolving to a Blob
+ */
+export function captureBlobFromVideo(
+  video: HTMLVideoElement,
+  options: CaptureOptions = {},
+): Promise<Blob | null> {
+  const { quality = 0.8, format = 'image/jpeg', flipHorizontal = true } = options;
+
+  return new Promise((resolve) => {
+    try {
+      const canvas = document.createElement('canvas');
+      const context = canvas.getContext('2d');
+
+      if (!context) {
+        resolve(null);
+        return;
+      }
+
+      canvas.width = video.videoWidth || 640;
+      canvas.height = video.videoHeight || 480;
+
+      context.save();
+      if (flipHorizontal) {
+        context.scale(-1, 1);
+        context.translate(-canvas.width, 0);
+      }
+
+      context.drawImage(video, 0, 0, canvas.width, canvas.height);
+      context.restore();
+
+      canvas.toBlob(
+        (blob) => {
+          resolve(blob);
+        },
+        format,
+        quality
+      );
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+/**
  * Creates a flash effect element
  */
 export function createFlashEffect(container: Element, duration = 200): void {
