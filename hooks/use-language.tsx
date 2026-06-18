@@ -12,7 +12,7 @@ interface LanguageContextType {
 const LanguageContext = createContext<LanguageContextType | undefined>(undefined);
 
 export function LanguageProvider({ children }: { children: React.ReactNode }) {
-  const [language, setLanguageState] = useState<string>('en');
+  const [language, setLanguageState] = useState<string>('vi');
   const [isInitialized, setIsInitialized] = useState(false);
 
   useEffect(() => {
@@ -35,7 +35,7 @@ export function LanguageProvider({ children }: { children: React.ReactNode }) {
     return null;
   }
 
-  const t = translations[language] || translations.en;
+  const t = translations[language] || translations.vi;
 
   return (
     <LanguageContext.Provider value={{ language, setLanguage, t }}>
